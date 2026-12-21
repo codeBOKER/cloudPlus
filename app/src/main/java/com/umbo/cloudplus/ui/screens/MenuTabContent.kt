@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Key
@@ -60,6 +62,7 @@ fun MenuTabContent(
     onRemovePasscode: () -> Unit = {},
     onRunWhatsAppBackupNow: () -> Unit = {},
     onReindexFiles: (() -> Unit)? = null,
+    onReopenOnboarding: () -> Unit,
     filesWithoutVectorsCount: Int = 0,
     totalFilesCount: Int
 ) {
@@ -522,6 +525,40 @@ fun MenuTabContent(
                             Text("Generate Vectors for $filesWithoutVectorsCount Existing Files")
                         }
                     }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "دليل الاستخدام (App Guide)",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "أعد مشاهدة الشرح التفاعلي لطريقة استخدام التطبيق وتشفير الملفات.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = onReopenOnboarding,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("عرض شرح استخدام التطبيق")
                 }
             }
         }
