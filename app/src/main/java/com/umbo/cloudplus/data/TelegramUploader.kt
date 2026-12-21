@@ -13,12 +13,18 @@ import java.net.URL
 class TelegramUploader(private val context: Context) {
     private val jinaVectorManager = JinaVectorManager(context)
 
-    private fun sanitizeToken(token: String): String {
-        var cleaned = token.trim()
+    private fun sanitizeToken(rawToken: String): String {
+        var cleaned = rawToken.trim()
+            .removeSurrounding("\"")
+            .removeSurrounding("'")
+            .trim()
         val prefixes = listOf(
             "https://api.telegram.org/bot",
             "http://api.telegram.org/bot",
-            "api.telegram.org/bot"
+            "api.telegram.org/bot",
+            "https://api.telegram.org/",
+            "http://api.telegram.org/",
+            "api.telegram.org/"
         )
         for (prefix in prefixes) {
             if (cleaned.startsWith(prefix, ignoreCase = true)) {
@@ -29,7 +35,7 @@ class TelegramUploader(private val context: Context) {
         if (cleaned.startsWith("bot", ignoreCase = true) && cleaned.length > 3 && cleaned[3].isDigit()) {
             cleaned = cleaned.substring(3)
         }
-        return cleaned.trim()
+        return cleaned.trim().trimEnd('/')
     }
 
     suspend fun uploadFile(
@@ -91,28 +97,36 @@ class TelegramUploader(private val context: Context) {
             }
             onProgress(0.3f)
 
-            // Step 3: Upload encrypted file to Telegram sendDocument API
+            // Step 3: Upload encrypted file to Telegram sendDocument API with fixed length streaming
             val encryptedFileSize = tempEncryptedFile.length()
             val boundary = "Boundary_" + System.currentTimeMillis()
+
+            val part1Str = "--$boundary\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n$chatId\r\n"
+            val part2Str = "--$boundary\r\nContent-Disposition: form-data; name=\"document\"; filename=\"$fileName\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            val part3Str = "\r\n--$boundary--\r\n"
+
+            val part1Bytes = part1Str.toByteArray(Charsets.UTF_8)
+            val part2Bytes = part2Str.toByteArray(Charsets.UTF_8)
+            val part3Bytes = part3Str.toByteArray(Charsets.UTF_8)
+
+            val totalPayloadLength = part1Bytes.size.toLong() + part2Bytes.size.toLong() + encryptedFileSize + part3Bytes.size.toLong()
+
             val urlStr = "https://api.telegram.org/bot$token/sendDocument"
             val url = URL(urlStr)
             val connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 20000
+                connectTimeout = 25000
                 readTimeout = 120000
-                setChunkedStreamingMode(0)
+                if (totalPayloadLength > 0) {
+                    setFixedLengthStreamingMode(totalPayloadLength)
+                }
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
 
             connection.outputStream.use { outputStream ->
-                outputStream.write("--$boundary\r\n".toByteArray())
-                outputStream.write("Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n".toByteArray())
-                outputStream.write("$chatId\r\n".toByteArray())
-
-                outputStream.write("--$boundary\r\n".toByteArray())
-                outputStream.write("Content-Disposition: form-data; name=\"document\"; filename=\"$fileName\"\r\n".toByteArray())
-                outputStream.write("Content-Type: application/octet-stream\r\n\r\n".toByteArray())
+                outputStream.write(part1Bytes)
+                outputStream.write(part2Bytes)
 
                 tempEncryptedFile.inputStream().use { fileInput ->
                     val buffer = ByteArray(8192)
@@ -127,8 +141,7 @@ class TelegramUploader(private val context: Context) {
                         }
                     }
                 }
-                outputStream.write("\r\n".toByteArray())
-                outputStream.write("--$boundary--\r\n".toByteArray())
+                outputStream.write(part3Bytes)
             }
 
             val responseCode = connection.responseCode
@@ -190,7 +203,36 @@ class TelegramUploader(private val context: Context) {
                     val json = JSONObject(responseText)
                     errorDetail = json.optString("description", responseText)
                 } catch (_: Exception) {}
-                Result.failure(Exception("خطأ في Telegram API ($responseCode): $errorDetail"))
+
+                val finalErrorMessage = when {
+                    responseCode == 403 || errorDetail.contains("Forbidden", ignoreCase = true) -> {
+                        when {
+                            errorDetail.contains("admin", ignoreCase = true) -> {
+                                "خطأ (403 Forbidden): البوت ليس مشرفاً (Admin) في القناة/المجموعة.\nيرجى إضافة البوت كـ Admin وتفعيل صلاحية نشر الرسائل والملفات في القناة."
+                            }
+                            errorDetail.contains("blocked", ignoreCase = true) -> {
+                                "خطأ (403 Forbidden): البوت محظور من قِبل المستخدم.\nيرجى فتح محادثة البوت في التليجرام والضغط على /start إلغاء الحظر."
+                            }
+                            errorDetail.contains("member", ignoreCase = true) -> {
+                                "خطأ (403 Forbidden): البوت ليس عضواً في المجموعة/القناة.\nيرجى إضافة البوت إلى القناة أو المجموعة أولاً."
+                            }
+                            else -> {
+                                "خطأ (403 Forbidden): التليجرام يرفض رفع الملفات لـ Chat ID ($chatId).\nالتفاصيل: $errorDetail\nتأكد من إضافة البوت كـ Admin في القناة أو البدء بمحادثة معه (/start)."
+                            }
+                        }
+                    }
+                    responseCode == 404 || errorDetail.equals("Not Found", ignoreCase = true) -> {
+                        "خطأ (404 Not Found): Bot Token غير صحيح أو منتهي الصلاحية في التلجرام.\nيرجى التأكد من نسخ الـ Bot Token الصحيح من BotFather وإدخاله في الإعدادات بدون أخطاء."
+                    }
+                    errorDetail.contains("chat not found", ignoreCase = true) -> {
+                        "خطأ: لم يتم العثور على Chat ID المتربط بالحساب ($chatId).\nيرجى التأكد من كتابة Chat ID صحيح وبدء محادثة (/start) مع البوت أولاً."
+                    }
+                    else -> {
+                        "خطأ في Telegram API ($responseCode): $errorDetail"
+                    }
+                }
+
+                Result.failure(Exception(finalErrorMessage))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -236,6 +278,9 @@ class TelegramUploader(private val context: Context) {
                     val json = JSONObject(errText)
                     detail = json.optString("description", errText)
                 } catch (_: Exception) {}
+                if (getFileCode == 404 || detail.equals("Not Found", ignoreCase = true)) {
+                    detail = "Bot Token غير صحيح أو منتهي الصلاحية (404 Not Found)"
+                }
                 return@withContext Result.failure(Exception("فشل الحصول على معلومات الملف من تلجرام: $detail"))
             }
 
@@ -314,7 +359,7 @@ class TelegramUploader(private val context: Context) {
             val chatId = settings.chatId.trim()
 
             if (token.isBlank() || chatId.isBlank()) {
-                return@withContext Result.failure(Exception("Bot Token and Chat ID cannot be empty"))
+                return@withContext Result.failure(Exception("Bot Token و Chat ID مطلوبان ولا يمكن إبقاؤهما فارغين"))
             }
 
             // 1. Verify Bot Token
@@ -326,29 +371,58 @@ class TelegramUploader(private val context: Context) {
             }
             if (meConn.responseCode != HttpURLConnection.HTTP_OK) {
                 val errText = meConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                var detail = "Invalid Bot Token (HTTP ${meConn.responseCode})"
+                var detail = "Bot Token غير صحيح (HTTP ${meConn.responseCode})"
                 try {
                     val json = JSONObject(errText)
                     detail = json.optString("description", detail)
                 } catch (_: Exception) {}
+                if (meConn.responseCode == 404 || detail.equals("Not Found", ignoreCase = true)) {
+                    detail = "Bot Token غير صحيح أو غير موجود على التلجرام (404 Not Found)"
+                }
                 return@withContext Result.failure(Exception(detail))
             }
 
-            // 2. Verify Chat ID access
-            val getChatUrl = "https://api.telegram.org/bot$token/getChat?chat_id=$chatId"
-            val chatConn = (URL(getChatUrl).openConnection() as HttpURLConnection).apply {
+            // 2. Verify Chat ID access & upload permissions
+            val sendActionUrl = "https://api.telegram.org/bot$token/sendChatAction?chat_id=$chatId&action=upload_document"
+            val actionConn = (URL(sendActionUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
             }
-            if (chatConn.responseCode != HttpURLConnection.HTTP_OK) {
-                val errText = chatConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                var detail = "Chat ID error (HTTP ${chatConn.responseCode})"
+            if (actionConn.responseCode != HttpURLConnection.HTTP_OK) {
+                val errText = actionConn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                var detail = "Chat ID Error (HTTP ${actionConn.responseCode})"
                 try {
                     val json = JSONObject(errText)
                     detail = json.optString("description", detail)
                 } catch (_: Exception) {}
-                return@withContext Result.failure(Exception("Bot cannot access Chat ID: $detail"))
+
+                val userFriendlyMessage = when {
+                    actionConn.responseCode == 403 || detail.contains("Forbidden", ignoreCase = true) -> {
+                        when {
+                            detail.contains("admin", ignoreCase = true) -> {
+                                "البوت ليس مشرفاً (Admin) في القناة/المجموعة. يرجى إضافة البوت كـ Admin وتفعيل صلاحية نشر الرسائل والملفات."
+                            }
+                            detail.contains("blocked", ignoreCase = true) -> {
+                                "البوت محظور من قِبل المستخدم. يرجى فتح محادثة البوت وإلغاء الحظر ثم الضغط على /start."
+                            }
+                            detail.contains("member", ignoreCase = true) -> {
+                                "البوت ليس عضواً في القناة/المجموعة. يرجى إضافة البوت إلى القناة/المجموعة أولاً."
+                            }
+                            else -> {
+                                "التليجرام يرفض الوصول لـ Chat ID (403 Forbidden): $detail"
+                            }
+                        }
+                    }
+                    detail.contains("chat not found", ignoreCase = true) -> {
+                        "لم يتم العثور على Chat ID ($chatId). يرجى التأكد من كتابته بدقة وبدء المحادثة مع البوت."
+                    }
+                    else -> {
+                        "البوت لا يستطيع إرسال الملفات لـ Chat ID: $detail"
+                    }
+                }
+
+                return@withContext Result.failure(Exception(userFriendlyMessage))
             }
 
             Result.success(Unit)
